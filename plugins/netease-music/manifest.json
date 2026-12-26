@@ -1,0 +1,33 @@
+{
+  "id": "org.orbis.connector.netease",
+  "name": "网易云音乐",
+  "version": "1.3.2",
+  "apiVersion": "0.1",
+  "mediaType": "audio",
+  "entry": "index.js",
+  "languages": [
+    "zh-CN"
+  ],
+  "author": "DSH",
+  "license": "MIT",
+  "description": "网易云音乐连接器：扫码或网页登录，首页顶部有“我喜欢的音乐”歌单入口并展示喜欢的歌曲，搜索与同步个人歌单，播放（支持 EM 音源换链）、歌词，以及歌手置顶 + 30 条热评精选评论。",
+  "features": [
+    "browse",
+    "filters",
+    "account",
+    "accountProfile",
+    "library",
+    "lyrics",
+    "comments"
+  ],
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://music.163.com",
+        "https://*.music.163.com",
+        "https://*.music.126.net",
+        "https://api.guazi.fun"
+      ]
+    }
+  }
+}
