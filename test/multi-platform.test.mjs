@@ -181,6 +181,244 @@ test('首页平台：自动按登录优先级，也可固定平台', async () =>
   assert.equal(fixedNetease.items[0].sourceName, '网易云音乐');
 });
 
+
+test('LX 音源导入：自动自测搜索/详情/歌词/取链，并可优先取链', async () => {
+  const script = `
+/**
+ * @name 夹具LX源
+ * @version 1.2.3
+ */
+const { EVENT_NAMES, on, send, utils } = globalThis.lx
+const digest = utils.crypto.md5('abc')
+const aes = utils.crypto.aesEncrypt(
+  utils.buffer.from('hello'),
+  'aes-128-cbc',
+  '0123456789abcdef',
+  'abcdef0123456789'
+).toString('hex')
+on(EVENT_NAMES.request, ({source, action, info}) => {
+  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported action'))
+  return Promise.resolve('https://music.163.com/lx/' + source + '/' + info.musicInfo.songmid + '/' + digest + '/' + aes + '.mp3')
+})
+send(EVENT_NAMES.inited, {
+  sources: {
+    wy: { name: '夹具LX源', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+  },
+})
+`;
+  const {invoke, host} = await makeFixture(async (url, input) => {
+    if (url.pathname === '/lx-source.js') {
+      return {status: 200, headers: {'content-type': 'application/javascript'}, body: script};
+    }
+    if (url.pathname === '/api/cloudsearch/pc') {
+      const form = new URLSearchParams(input.body);
+      assert.equal(form.get('s'), '周杰伦');
+      return plain({code: 200, result: {songCount: 1, songs: [{
+        id: 5257138, name: '屋顶', fee: 0, dt: 200000,
+        ar: [{id: 1, name: '周杰伦'}], al: {id: 2, name: '屋顶', picUrl: 'https://p1.music.126.net/a.jpg'},
+      }]}});
+    }
+    if (url.pathname === '/api/song/detail') {
+      const ids = JSON.parse(url.searchParams.get('ids'));
+      assert.deepEqual(ids.map(String), ['5257138']);
+      return plain({code: 200, songs: [{
+        id: 5257138, name: '屋顶', fee: 0, dt: 200000,
+        ar: [{id: 1, name: '周杰伦'}], al: {id: 2, name: '屋顶', picUrl: 'https://p1.music.126.net/a.jpg'},
+      }]});
+    }
+    if (url.pathname === '/api/song/lyric') {
+      assert.equal(url.searchParams.get('id'), '5257138');
+      return plain({code: 200, lrc: {lyric: '[00:00.00]屋顶\n[00:10.00]在屋顶唱着你的歌'}});
+    }
+    if (url.pathname === '/api/nuser/account/get') {
+      return plain({code: 200, account: null, profile: null});
+    }
+    if (url.pathname === '/api/song/enhance/player/url/v1') {
+      return plain({code: 200, data: [{
+        id: 5257138, url: 'https://m701.music.126.net/normal/song.mp3',
+        br: 320000, code: 200, level: 'exhigh', type: 'mp3',
+      }]});
+    }
+    return null;
+  });
+  const settings = {
+    lxMode: 'fallback', lxSelfTest: true, lxTestQuery: '周杰伦', lxScript: script,
+  };
+  const search = await invoke('search', {query: '周杰伦', page: 1, filter: {type: 'song'}, settings});
+  assert.ok(search.items.length > 0);
+  const state = JSON.parse(await host.storage.get('lx.state.v1'));
+  assert.equal(state.result.ok, true);
+  assert.equal(state.result.tested.search, true);
+  assert.equal(state.result.tested.detail, true);
+  assert.equal(state.result.tested.lyrics, true);
+  assert.equal(state.result.tested.musicUrl, true);
+  assert.equal(state.result.sourceName, '夹具LX源');
+  assert.ok(state.result.url.includes('music.163.com/lx/wy/5257138/900150983cd24fb0d6963f7d28e17f72/ffcb80bec2437fc2e30b0ef0a8ec5b64.mp3'));
+  const account = await invoke('accountProfile', {settings, subSourceId: 'netease'});
+  assert.match(account.quotaSummary, /LX音源：自检通过/);
+  const resolved = await invoke('resolve', {
+    itemId: 'song:5257138', preferredLevel: 'higher', settings: {...settings, lxMode: 'prefer'},
+  });
+  assert.equal(resolved.kind, 'audio');
+  assert.match(resolved.sources[0].label, /LX音源/);
+  assert.match(resolved.sources[0].url, /music\.163\.com\/lx\/wy\/5257138\/900150983cd24fb0d6963f7d28e17f72\/ffcb80bec2437fc2e30b0ef0a8ec5b64\.mp3/);
+  const urlSearch = await invoke('search', {
+    query: '周杰伦', page: 1, filter: {type: 'song'},
+    settings: {...settings, lxScript: '', lxScriptUrl: 'https://music.163.com/lx-source.js'},
+  });
+  assert.ok(urlSearch.items.length > 0);
+  const urlState = JSON.parse(await host.storage.get('lx.state.v1'));
+  assert.equal(urlState.result.ok, true);
+  assert.equal(urlState.result.meta.name, '夹具LX源');
+});
+
+
+test('LX 音源 QQ 映射：tx 源自测与优先取链', async () => {
+  const script = `
+const { EVENT_NAMES, on, send } = globalThis.lx
+on(EVENT_NAMES.request, ({source, action, info}) => {
+  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported action'))
+  return Promise.resolve('https://music.163.com/lx/' + source + '/' + info.musicInfo.songmid + '/' + info.musicInfo.songid + '.mp3')
+})
+send(EVENT_NAMES.inited, {
+  sources: { tx: { name: 'TX夹具源', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] } },
+})
+`;
+  const {invoke, host} = await makeFixture(async (url, input) => {
+    if (url.pathname === '/soso/fcgi-bin/client_search_cp') {
+      assert.equal(url.searchParams.get('w'), '周杰伦');
+      return plain({code: 0, data: {song: {totalnum: 1, list: [qqSongRow('003oF0Pc0ahSx4', 95742, '屋顶')]}}});
+    }
+    if (url.pathname === '/v8/fcg-bin/fcg_play_single_song.fcg') {
+      assert.equal(url.searchParams.get('songmid'), '003oF0Pc0ahSx4');
+      return plain({code: 0, data: [qqSongRow('003oF0Pc0ahSx4', 95742, '屋顶')]});
+    }
+    if (url.pathname === '/cgi-bin/musicu.fcg') {
+      const body = JSON.parse(input.body);
+      if (body.req_0 && body.req_0.module === 'music.musichallSong.PlayLyricInfo') {
+        return plain({code: 0, req_0: {code: 0, data: {lyric: Buffer.from('[00:00.00]屋顶').toString('base64')}}});
+      }
+    }
+    return null;
+  });
+  const settings = {lxMode: 'prefer', lxSelfTest: true, lxTestQuery: '周杰伦', lxScript: script};
+  const search = await invoke('search', {
+    query: '周杰伦', page: 1, filter: {type: 'song'}, settings: {...settings, searchScope: 'qq'},
+  });
+  assert.ok(search.items.length > 0);
+  const state = JSON.parse(await host.storage.get('lx.state.v1'));
+  assert.equal(state.result.ok, true);
+  assert.equal(state.result.platform, 'qq');
+  assert.equal(state.result.sourceKey, 'tx');
+  assert.ok(state.result.url.includes('music.163.com/lx/tx/003oF0Pc0ahSx4/95742.mp3'));
+  const resolved = await invoke('resolve', {
+    itemId: 'qq:song:003oF0Pc0ahSx4', preferredLevel: 'higher', settings,
+  });
+  assert.equal(resolved.kind, 'audio');
+  assert.match(resolved.sources[0].label, /LX音源/);
+  assert.match(resolved.sources[0].url, /music\.163\.com\/lx\/tx\/003oF0Pc0ahSx4\/95742\.mp3/);
+});
+
+
+test('只配置 LX：首页默认随机 LX 歌曲，搜索/详情/取链都标为 LX', async () => {
+  const script = `
+const { EVENT_NAMES, on, send } = globalThis.lx
+on(EVENT_NAMES.request, ({source, action, info}) => {
+  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported action'))
+  return Promise.resolve('https://music.163.com/lx/' + source + '/' + info.musicInfo.songmid + '.mp3')
+})
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: 'LX首页源', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] } },
+})
+`;
+  const song = {
+    id: 5257138, name: '屋顶', fee: 0, dt: 200000,
+    ar: [{id: 1, name: '周杰伦'}], al: {id: 2, name: '屋顶', picUrl: 'https://p1.music.126.net/a.jpg'},
+  };
+  const {invoke, host} = await makeFixture(async (url, input) => {
+    if (url.pathname === '/api/cloudsearch/pc') {
+      return plain({code: 200, result: {songCount: 1, songs: [song]}});
+    }
+    if (url.pathname === '/api/song/detail') {
+      return plain({code: 200, songs: [song]});
+    }
+    if (url.pathname === '/api/song/lyric') {
+      return plain({code: 200, lrc: {lyric: '[00:00.00]屋顶'}});
+    }
+    return null;
+  });
+  const settings = {
+    platform: 'auto', searchScope: 'all', lxMode: 'fallback',
+    lxSelfTest: true, lxTestQuery: '周杰伦', lxScript: script,
+  };
+  const latest = await invoke('latest', {page: 1, settings});
+  assert.ok(latest.items.length > 0);
+  assert.equal(latest.items[0].sourceName, 'LX音源');
+  assert.equal(latest.items[0].subSourceId, 'lx');
+  assert.ok(latest.items[0].id.startsWith('lx:song:'));
+  assert.equal(latest.items[0].metadata.lxSource, true);
+  const search = await invoke('search', {
+    query: '屋顶', page: 1, filter: {type: 'song'}, settings,
+  });
+  assert.ok(search.items.length > 0);
+  assert.equal(search.items[0].sourceName, 'LX音源');
+  assert.equal(search.items[0].subSourceId, 'lx');
+  assert.ok(search.items[0].id.startsWith('lx:song:'));
+  const detail = await invoke('detail', {itemId: search.items[0].id, settings});
+  assert.equal(detail.id, search.items[0].id);
+  assert.equal(detail.sourceName, 'LX音源');
+  assert.equal(detail.subSourceId, 'lx');
+  const resolved = await invoke('resolve', {itemId: search.items[0].id, settings});
+  assert.equal(resolved.kind, 'audio');
+  assert.match(resolved.sources[0].label, /LX音源/);
+  assert.match(resolved.sources[0].url, /music\.163\.com\/lx\/wy\/5257138\.mp3/);
+  await host.cookies.set('https://music.163.com', 'MUSIC_U=fixture-session');
+  const explicit = await invoke('search', {
+    query: '屋顶', page: 1, filter: {type: 'song'},
+    settings: {...settings, searchScope: 'lx'},
+  });
+  assert.equal(explicit.items[0].sourceName, 'LX音源');
+});
+
+test('LX 音源失败：不支持的源声明会自检失败并回退官方', async () => {
+  const script = `
+const { EVENT_NAMES, on, send } = globalThis.lx
+on(EVENT_NAMES.request, () => Promise.resolve('https://music.163.com/lx/unsupported.mp3'))
+send(EVENT_NAMES.inited, {
+  sources: { kw: { name: '只有酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } },
+})
+`;
+  const {invoke, host} = await makeFixture(async (url) => {
+    if (url.pathname === '/api/cloudsearch/pc') {
+      return plain({code: 200, result: {songCount: 1, songs: [{
+        id: 5257138, name: '屋顶', fee: 0, dt: 200000,
+        ar: [{id: 1, name: '周杰伦'}], al: {id: 2, name: '屋顶'},
+      }]}});
+    }
+    if (url.pathname === '/api/nuser/account/get') {
+      return plain({code: 200, account: null, profile: null});
+    }
+    if (url.pathname === '/api/song/enhance/player/url/v1') {
+      return plain({code: 200, data: [{
+        id: 5257138, url: 'https://m701.music.126.net/normal/song.mp3',
+        br: 320000, code: 200, level: 'exhigh', type: 'mp3',
+      }]});
+    }
+    return null;
+  });
+  const settings = {lxMode: 'fallback', lxSelfTest: true, lxScript: script};
+  const search = await invoke('search', {query: '周杰伦', page: 1, filter: {type: 'song'}, settings});
+  assert.ok(search.items.length > 0);
+  const state = JSON.parse(await host.storage.get('lx.state.v1'));
+  assert.equal(state.result.ok, false);
+  assert.match(state.result.error, /wy \/ tx/);
+  const account = await invoke('accountProfile', {settings, subSourceId: 'netease'});
+  assert.match(account.quotaSummary, /LX音源：自检失败/);
+  const resolved = await invoke('resolve', {itemId: 'song:5257138', settings});
+  assert.equal(resolved.kind, 'audio');
+  assert.equal(resolved.sources[0].label, '极高音质');
+});
+
 test('QQ 音乐扫码登录：二维码、已扫码、授权码交换与凭证回写', async () => {
   let polls = 0;
   const {invoke, host} = await makeFixture(async (url, input) => {

@@ -72,7 +72,10 @@ test('manifest: 网易云音频插件的声明与能力完整', async () => {
   assert.ok(manifest.permissions.network.origins.includes('https://api.guazi.fun'));
   const {invoke} = await makeFixture(async () => plain({}));
   const settings = await invoke('settings');
-  assert.deepEqual(settings.items.map(row => row.key), ['platform', 'searchScope', 'level', 'emKey', 'emMode']);
+  assert.deepEqual(settings.items.map(row => row.key), [
+    'platform', 'searchScope', 'level', 'emKey', 'emMode',
+    'lxMode', 'lxScriptUrl', 'lxScript', 'lxSelfTest', 'lxTestQuery',
+  ]);
   assert.equal(settings.items.find(row => row.key === 'platform').defaultValue, 'auto');
   assert.deepEqual(settings.items.find(row => row.key === 'platform').options, {
     auto: '自动（按登录优先级）', netease: '网易云音乐', qq: 'QQ音乐', soda: '汽水音乐',

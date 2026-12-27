@@ -1,7 +1,7 @@
 {
   "id": "org.orbis.connector.netease",
   "name": "三平台音乐",
-  "version": "2.0.4",
+  "version": "2.2.0",
   "apiVersion": "0.1",
   "mediaType": "audio",
   "entry": "index.js",
@@ -10,7 +10,7 @@
   ],
   "author": "DSH",
   "license": "MIT",
-  "description": "网易云音乐、QQ 音乐、汽水音乐三平台音频连接器：三个来源账号子源，QQ 音乐与汽水音乐扫码登录，首页可选自动按登录态（网易云 > QQ音乐 > 汽水音乐）或固定平台，默认三平台聚合搜索并优先正版歌曲，播放、歌词与歌手置顶 + 30 条热评精选评论。",
+  "description": "网易云音乐、QQ 音乐、汽水音乐三平台音频连接器：三个来源账号子源，QQ 音乐与汽水音乐扫码登录，首页可选自动按登录态（网易云 > QQ音乐 > 汽水音乐）或固定平台；只配置 LX 音源且三个平台未登录时，首页默认展示 LX 随机歌曲，LX 搜索/详情结果统一标为 LX 音源并可自动自测取链。",
   "features": [
     "browse",
     "filters",
@@ -65,7 +65,19 @@
         "https://*.snssdk.com",
         "https://*.bytedance.com",
         "https://*.bytedance.net",
-        "https://*.byted.org"
+        "https://*.byted.org",
+        "https://*.kugou.com",
+        "https://*.kgimg.com",
+        "https://*.kuwo.cn",
+        "https://*.kwimg.cn",
+        "https://*.migu.cn",
+        "https://*.migu.com",
+        "https://*.bilibili.com",
+        "https://*.biliapi.net",
+        "https://*.biliapi.com",
+        "https://*.hdslb.com",
+        "https://*.bilivideo.com",
+        "https://*.akamaized.net"
       ]
     }
   }

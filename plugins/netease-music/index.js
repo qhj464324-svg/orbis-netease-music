@@ -81,6 +81,7 @@ export default function createPlugin(host) {
   ];
   const SEARCH_SCOPES = {
     all: '三平台聚合',
+    lx: '仅LX音源',
     netease: '仅网易云音乐',
     qq: '仅QQ音乐',
     soda: '仅汽水音乐',
@@ -144,7 +145,13 @@ export default function createPlugin(host) {
       || host.endsWith('.douyinpic.com') || host.endsWith('.douyinvod.com')
       || host.endsWith('.bytecdn.cn') || host.endsWith('.bytecdntp.com')
       || host.endsWith('.snssdk.com') || host.endsWith('.bytedance.com')
-      || host.endsWith('.bytedance.net') || host.endsWith('.byted.org');
+      || host.endsWith('.bytedance.net') || host.endsWith('.byted.org')
+      || host.endsWith('.kugou.com') || host.endsWith('.kgimg.com')
+      || host.endsWith('.kuwo.cn') || host.endsWith('.kwimg.cn')
+      || host.endsWith('.migu.cn') || host.endsWith('.migu.com')
+      || host.endsWith('.bilibili.com') || host.endsWith('.biliapi.net')
+      || host.endsWith('.biliapi.com') || host.endsWith('.hdslb.com')
+      || host.endsWith('.bilivideo.com') || host.endsWith('.akamaized.net');
   }
   function imageResource(raw) {
     const url = httpsUrl(raw);
@@ -280,6 +287,12 @@ export default function createPlugin(host) {
     const text = typeof raw === 'string' ? raw.trim()
       : typeof raw === 'number' && Number.isSafeInteger(raw) ? String(raw) : '';
     if (!text) throw itemIdError(raw);
+    if (/^lx:/i.test(text)) {
+      const inner = text.slice(3);
+      if (!inner) throw itemIdError(raw);
+      const parsed = parseAnyItemId(inner);
+      return {...parsed, lxItem: true, lxOriginalId: inner};
+    }
     if (/^qq:/i.test(text) || /^https?:\/\/(?:[a-z0-9-]+\.)*y\.qq\.com\//i.test(text)) {
       return parseQqItemId(text);
     }
@@ -509,6 +522,1017 @@ export default function createPlugin(host) {
   async function getJson(url, headers, label) {
     const response = await requestHost(url, {method: 'GET', headers});
     return jsonOfResponse(response, label);
+  }
+
+  // ---------- LX 音源兼容层 ----------
+
+  const LX_STATE_KEY = 'lx.state.v1';
+  const LX_PLATFORM_KEYS = {netease: 'wy', qq: 'tx'};
+  let lxRuntimeCache = null;
+  let lxEnsurePromise = null;
+  let lxAesSbox = null;
+
+  function lxMeta(script) {
+    const text = String(script || '');
+    const read = key => {
+      const match = new RegExp('@' + key + '[ \\t]+([^\\r\\n]+)').exec(text);
+      return match ? oneLine(match[1], 160) : '';
+    };
+    return {
+      name: read('name') || 'LX音源',
+      description: read('description'),
+      version: read('version') || '1.0.0',
+      author: read('author'),
+      homepage: read('homepage'),
+      rawScript: text,
+    };
+  }
+  function lxMetaStored(meta) {
+    return {
+      name: meta.name,
+      description: meta.description,
+      version: meta.version,
+      author: meta.author,
+      homepage: meta.homepage,
+    };
+  }
+  function lxUtf8Bytes(text) {
+    const source = String(text);
+    const out = [];
+    for (let i = 0; i < source.length; i += 1) {
+      let code = source.charCodeAt(i);
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < source.length) {
+        const low = source.charCodeAt(i + 1);
+        if (low >= 0xDC00 && low <= 0xDFFF) {
+          code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+          i += 1;
+        }
+      }
+      if (code < 0x80) out.push(code);
+      else if (code < 0x800) out.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+      else if (code < 0x10000) out.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+      else out.push(0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+    }
+    return new Uint8Array(out);
+  }
+  function lxUtf8Text(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length;) {
+      const first = bytes[i++];
+      if (first < 0x80) { out += String.fromCharCode(first); continue; }
+      let code = 0;
+      let need = 0;
+      if ((first & 0xE0) === 0xC0) { code = first & 0x1F; need = 1; }
+      else if ((first & 0xF0) === 0xE0) { code = first & 0x0F; need = 2; }
+      else if ((first & 0xF8) === 0xF0) { code = first & 0x07; need = 3; }
+      else { out += '\uFFFD'; continue; }
+      if (i + need > bytes.length) { out += '\uFFFD'; break; }
+      let valid = true;
+      for (let j = 0; j < need; j += 1) {
+        const next = bytes[i + j];
+        if ((next & 0xC0) !== 0x80) { valid = false; break; }
+        code = (code << 6) | (next & 0x3F);
+      }
+      if (!valid) { out += '\uFFFD'; continue; }
+      i += need;
+      if (code <= 0xFFFF) out += String.fromCharCode(code);
+      else {
+        code -= 0x10000;
+        out += String.fromCharCode(0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF));
+      }
+    }
+    return out;
+  }
+  function lxBase64Encode(bytes) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += alphabet[a >> 2] + alphabet[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+      out += i + 2 < bytes.length ? alphabet[c & 63] : '=';
+    }
+    return out;
+  }
+  function lxBase64Decode(text) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const clean = String(text).replace(/[^A-Za-z0-9+/=_-]/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const out = [];
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (ch === '=') break;
+      const value = alphabet.indexOf(ch);
+      if (value < 0) continue;
+      buffer = (buffer << 6) | value;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((buffer >> bits) & 0xFF);
+      }
+    }
+    return new Uint8Array(out);
+  }
+  function lxHexEncode(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 1) out += bytes[i].toString(16).padStart(2, '0');
+    return out;
+  }
+  function lxHexDecode(text) {
+    const clean = String(text).replace(/[^0-9A-Fa-f]/g, '');
+    const out = new Uint8Array(Math.floor(clean.length / 2));
+    for (let i = 0; i < out.length; i += 1) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  function lxBytes(input, format = 'utf8') {
+    if (input instanceof Uint8Array) return new Uint8Array(input);
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (Array.isArray(input)) return Uint8Array.from(input);
+    if (typeof input === 'string') {
+      const encoding = String(format || 'utf8').toLowerCase();
+      if (encoding === 'base64') return lxBase64Decode(input);
+      if (encoding === 'hex') return lxHexDecode(input);
+      return lxUtf8Bytes(input);
+    }
+    if (input === undefined || input === null) return new Uint8Array();
+    return lxUtf8Bytes(String(input));
+  }
+  function lxMakeBuffer(input) {
+    const bytes = lxBytes(input);
+    bytes.toString = function toString(format) {
+      const encoding = String(format || 'utf8').toLowerCase();
+      if (encoding === 'base64') return lxBase64Encode(this);
+      if (encoding === 'hex') return lxHexEncode(this);
+      return lxUtf8Text(this);
+    };
+    return bytes;
+  }
+  function lxBufferToString(input, format) {
+    return lxMakeBuffer(input).toString(format || 'utf8');
+  }
+  function lxRotl8(value, shift) {
+    return ((value << shift) | (value >> (8 - shift))) & 0xFF;
+  }
+  function lxGfMul(a, b) {
+    let result = 0;
+    let x = a;
+    let y = b;
+    for (let i = 0; i < 8; i += 1) {
+      if (y & 1) result ^= x;
+      const high = x & 0x80;
+      x = (x << 1) & 0xFF;
+      if (high) x ^= 0x1B;
+      y >>= 1;
+    }
+    return result;
+  }
+  function lxAesTables() {
+    if (lxAesSbox) return lxAesSbox;
+    const sbox = new Uint8Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let inverse = 0;
+      if (i) {
+        let base = i;
+        let power = 254;
+        let result = 1;
+        while (power) {
+          if (power & 1) result = lxGfMul(result, base);
+          base = lxGfMul(base, base);
+          power >>= 1;
+        }
+        inverse = result;
+      }
+      sbox[i] = inverse ^ lxRotl8(inverse, 1) ^ lxRotl8(inverse, 2)
+        ^ lxRotl8(inverse, 3) ^ lxRotl8(inverse, 4) ^ 0x63;
+    }
+    lxAesSbox = sbox;
+    return sbox;
+  }
+  function lxAesExpandKey(key) {
+    const sbox = lxAesTables();
+    const expanded = new Uint8Array(176);
+    expanded.set(key);
+    let generated = 16;
+    let rcon = 1;
+    while (generated < 176) {
+      const temp = [
+        expanded[generated - 4], expanded[generated - 3],
+        expanded[generated - 2], expanded[generated - 1],
+      ];
+      if (generated % 16 === 0) {
+        const first = temp[0];
+        temp[0] = sbox[temp[1]] ^ rcon;
+        temp[1] = sbox[temp[2]];
+        temp[2] = sbox[temp[3]];
+        temp[3] = sbox[first];
+        rcon = lxGfMul(rcon, 2);
+      }
+      for (let i = 0; i < 4; i += 1) expanded[generated + i] = expanded[generated - 16 + i] ^ temp[i];
+      generated += 4;
+    }
+    return expanded;
+  }
+  function lxAesAddRoundKey(state, key, offset) {
+    for (let i = 0; i < 16; i += 1) state[i] ^= key[offset + i];
+  }
+  function lxAesSubBytes(state) {
+    const sbox = lxAesTables();
+    for (let i = 0; i < 16; i += 1) state[i] = sbox[state[i]];
+  }
+  function lxAesShiftRows(state) {
+    const copy = new Uint8Array(state);
+    for (let row = 0; row < 4; row += 1) {
+      for (let col = 0; col < 4; col += 1) state[row + 4 * col] = copy[row + 4 * ((col + row) & 3)];
+    }
+  }
+  function lxAesMixColumns(state) {
+    for (let col = 0; col < 4; col += 1) {
+      const index = 4 * col;
+      const a0 = state[index];
+      const a1 = state[index + 1];
+      const a2 = state[index + 2];
+      const a3 = state[index + 3];
+      state[index] = lxGfMul(a0, 2) ^ lxGfMul(a1, 3) ^ a2 ^ a3;
+      state[index + 1] = a0 ^ lxGfMul(a1, 2) ^ lxGfMul(a2, 3) ^ a3;
+      state[index + 2] = a0 ^ a1 ^ lxGfMul(a2, 2) ^ lxGfMul(a3, 3);
+      state[index + 3] = lxGfMul(a0, 3) ^ a1 ^ a2 ^ lxGfMul(a3, 2);
+    }
+  }
+  function lxAesEncryptBlock(block, expanded) {
+    const state = new Uint8Array(block);
+    lxAesAddRoundKey(state, expanded, 0);
+    for (let round = 1; round < 10; round += 1) {
+      lxAesSubBytes(state);
+      lxAesShiftRows(state);
+      lxAesMixColumns(state);
+      lxAesAddRoundKey(state, expanded, round * 16);
+    }
+    lxAesSubBytes(state);
+    lxAesShiftRows(state);
+    lxAesAddRoundKey(state, expanded, 160);
+    return state;
+  }
+  function lxAesEncrypt(buffer, mode, key, iv) {
+    const keyBytes = lxBytes(key, typeof key === 'string' ? 'utf8' : 'utf8');
+    if (keyBytes.length < 16) throw host.error('BAD_INPUT', 'LX AES key 至少需要 16 字节');
+    const key16 = keyBytes.slice(0, 16);
+    const expanded = lxAesExpandKey(key16);
+    const input = lxBytes(buffer);
+    const padding = 16 - (input.length % 16);
+    const padded = new Uint8Array(input.length + padding);
+    padded.set(input);
+    padded.fill(padding, input.length);
+    const useCbc = /cbc/i.test(String(mode || ''));
+    const vector = useCbc ? lxBytes(iv) : null;
+    if (useCbc && vector.length < 16) throw host.error('BAD_INPUT', 'LX AES CBC iv 至少需要 16 字节');
+    let previous = useCbc ? vector.slice(0, 16) : null;
+    const output = new Uint8Array(padded.length);
+    for (let offset = 0; offset < padded.length; offset += 16) {
+      const block = padded.slice(offset, offset + 16);
+      if (useCbc) for (let i = 0; i < 16; i += 1) block[i] ^= previous[i];
+      const encrypted = lxAesEncryptBlock(block, expanded);
+      output.set(encrypted, offset);
+      if (useCbc) previous = encrypted;
+    }
+    return lxMakeBuffer(output);
+  }
+  function lxMd5(input) {
+    const bytes = lxBytes(input);
+    const paddedLength = (((bytes.length + 8) >> 6) + 1) << 6;
+    const padded = new Uint8Array(paddedLength);
+    padded.set(bytes);
+    padded[bytes.length] = 0x80;
+    const bitLength = bytes.length * 8;
+    padded[paddedLength - 8] = bitLength & 0xFF;
+    padded[paddedLength - 7] = (bitLength >>> 8) & 0xFF;
+    padded[paddedLength - 6] = (bitLength >>> 16) & 0xFF;
+    padded[paddedLength - 5] = (bitLength >>> 24) & 0xFF;
+    const shifts = [
+      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const constants = [];
+    for (let i = 0; i < 64; i += 1) {
+      constants.push(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0);
+    }
+    let a0 = 0x67452301;
+    let b0 = 0xEFCDAB89;
+    let c0 = 0x98BADCFE;
+    let d0 = 0x10325476;
+    for (let offset = 0; offset < padded.length; offset += 64) {
+      const words = new Uint32Array(16);
+      for (let i = 0; i < 16; i += 1) {
+        const p = offset + i * 4;
+        words[i] = (padded[p] | (padded[p + 1] << 8) | (padded[p + 2] << 16) | (padded[p + 3] << 24)) >>> 0;
+      }
+      let a = a0;
+      let b = b0;
+      let c = c0;
+      let d = d0;
+      for (let i = 0; i < 64; i += 1) {
+        let f;
+        let g;
+        if (i < 16) { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
+        else { f = c ^ (b | ~d); g = (7 * i) & 15; }
+        const sum = (a + (f >>> 0) + constants[i] + words[g]) >>> 0;
+        const rotated = ((sum << shifts[i]) | (sum >>> (32 - shifts[i]))) >>> 0;
+        a = d;
+        d = c;
+        c = b;
+        b = (b + rotated) >>> 0;
+      }
+      a0 = (a0 + a) >>> 0;
+      b0 = (b0 + b) >>> 0;
+      c0 = (c0 + c) >>> 0;
+      d0 = (d0 + d) >>> 0;
+    }
+    const result = new Uint8Array(16);
+    const values = [a0, b0, c0, d0];
+    for (let i = 0; i < 4; i += 1) {
+      result[i * 4] = values[i] & 0xFF;
+      result[i * 4 + 1] = (values[i] >>> 8) & 0xFF;
+      result[i * 4 + 2] = (values[i] >>> 16) & 0xFF;
+      result[i * 4 + 3] = (values[i] >>> 24) & 0xFF;
+    }
+    return lxHexEncode(result);
+  }
+  function lxDerValue(bytes, position) {
+    if (position >= bytes.length) return null;
+    const tag = bytes[position];
+    let length = bytes[position + 1];
+    let cursor = position + 2;
+    if (length & 0x80) {
+      const count = length & 0x7F;
+      length = 0;
+      for (let i = 0; i < count; i += 1) length = (length << 8) | bytes[cursor + i];
+      cursor += count;
+    }
+    return {tag, start: cursor, length, end: cursor + length};
+  }
+  function lxDerInteger(bytes, value) {
+    let offset = value.start;
+    while (offset < value.end && bytes[offset] === 0) offset += 1;
+    return BigInt('0x' + (lxHexEncode(bytes.slice(offset, value.end)) || '0'));
+  }
+  function lxRsaEncrypt(buffer, key) {
+    if (typeof BigInt !== 'function') throw host.error('UNSUPPORTED_METHOD', '当前运行时缺少 BigInt，LX RSA 不可用');
+    const pem = String(key || '');
+    const match = /-----BEGIN (RSA PUBLIC KEY|PUBLIC KEY)-----([\s\S]+?)-----END \1-----/.exec(pem);
+    if (!match) throw host.error('BAD_INPUT', 'LX RSA 公钥格式无法识别');
+    const der = lxBase64Decode(match[2].replace(/\s+/g, ''));
+    const root = lxDerValue(der, 0);
+    if (!root || root.tag !== 0x30) throw host.error('BAD_INPUT', 'LX RSA 公钥 DER 无效');
+    let rsa;
+    if (match[1] === 'RSA PUBLIC KEY') {
+      rsa = root;
+    } else {
+      const algorithm = lxDerValue(der, root.start);
+      const bitString = algorithm ? lxDerValue(der, algorithm.end) : null;
+      if (!bitString || bitString.tag !== 0x03) throw host.error('BAD_INPUT', 'LX RSA 公钥缺少 BIT STRING');
+      rsa = lxDerValue(der, bitString.start + 1);
+    }
+    if (!rsa || rsa.tag !== 0x30) throw host.error('BAD_INPUT', 'LX RSA 公钥缺少 RSAPublicKey');
+    const modulusValue = lxDerValue(der, rsa.start);
+    const exponentValue = modulusValue ? lxDerValue(der, modulusValue.end) : null;
+    if (!modulusValue || !exponentValue) throw host.error('BAD_INPUT', 'LX RSA 公钥缺少模数');
+    const modulus = lxDerInteger(der, modulusValue);
+    const exponent = lxDerInteger(der, exponentValue);
+    const size = Math.ceil(modulus.toString(16).length / 2);
+    const input = lxBytes(buffer);
+    if (input.length > size) throw host.error('BAD_INPUT', 'LX RSA 输入过长');
+    const block = new Uint8Array(size);
+    block.set(input, size - input.length);
+    let value = BigInt(0);
+    for (let i = 0; i < block.length; i += 1) value = (value << BigInt(8)) | BigInt(block[i]);
+    let result = BigInt(1);
+    let base = value % modulus;
+    let power = exponent;
+    while (power > BigInt(0)) {
+      if (power & BigInt(1)) result = (result * base) % modulus;
+      base = (base * base) % modulus;
+      power >>= BigInt(1);
+    }
+    const output = new Uint8Array(size);
+    let remaining = result;
+    for (let i = size - 1; i >= 0; i -= 1) {
+      output[i] = Number(remaining & BigInt(0xFF));
+      remaining >>= BigInt(8);
+    }
+    return lxMakeBuffer(output);
+  }
+  function lxRequestShim(url, options = {}, callback) {
+    const method = String(options.method || 'GET').toUpperCase();
+    const headers = { ...(options.headers || {}) };
+    if (!Object.keys(headers).some(key => key.toLowerCase() === 'user-agent')) {
+      headers['User-Agent'] = QQ_WEB_UA;
+    }
+    let body;
+    const form = options.form !== undefined ? options.form : options.formData;
+    if (form !== undefined) {
+      body = typeof form === 'string' ? form : form instanceof Uint8Array ? lxUtf8Text(form) : encodeForm(form);
+      if (!Object.keys(headers).some(key => key.toLowerCase() === 'content-type')) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      }
+    } else if (options.body !== undefined) {
+      body = typeof options.body === 'string' ? options.body
+        : options.body instanceof Uint8Array ? lxUtf8Text(options.body) : JSON.stringify(options.body);
+    }
+    let cancelled = false;
+    let done = false;
+    const finish = (error, response, parsed) => {
+      if (done || cancelled) return;
+      done = true;
+      if (typeof callback === 'function') callback(error, response, parsed);
+    };
+    const timeout = Number(options.timeout);
+    if (Number.isFinite(timeout) && timeout > 0) {
+      const deadline = Date.now() + Math.min(30000, Math.max(1000, timeout));
+      const watchdog = async () => {
+        while (!done && Date.now() < deadline) await host.sleep(200);
+        if (!done) finish(new Error('LX request timeout'), null, null);
+      };
+      watchdog().catch(() => {});
+    }
+    const requestOptions = {
+      method,
+      headers,
+      ...(body !== undefined && method !== 'GET' && method !== 'HEAD' ? {body} : {}),
+    };
+    Promise.resolve(requestHost(url, requestOptions)).then(response => {
+      const raw = typeof response.body === 'string' ? response.body : '';
+      let parsed = raw;
+      try { parsed = JSON.parse(raw); } catch { /* 保持原始文本。 */ }
+      const result = {
+        statusCode: response.status,
+        statusMessage: '',
+        headers: response.headers || {},
+        bytes: raw.length,
+        raw,
+        body: parsed,
+      };
+      finish(null, result, parsed);
+    }).catch(error => {
+      const denied = error && error.code === 'PERMISSION_DENIED';
+      finish(denied
+        ? host.error('PERMISSION_DENIED', 'LX 音源请求的域名或请求头未获授权，请在插件详情开启「单插件信任 / 宽松网络模式」后重试')
+        : error, null, null);
+    });
+    return () => {
+      cancelled = true;
+      done = true;
+    };
+  }
+  function lxRandomBytes(size) {
+    const length = Math.max(0, Math.floor(Number(size) || 0));
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+    return lxMakeBuffer(bytes);
+  }
+  async function lxCreateRuntime(script) {
+    const meta = lxMeta(script);
+    let requestHandler = null;
+    let initedReady = false;
+    let initedData = null;
+    let initedError = null;
+    const timers = new Map();
+    let timerId = 0;
+    const setTimeoutShim = (fn, ms, ...args) => {
+      const id = ++timerId;
+      const entry = {cancelled: false};
+      timers.set(id, entry);
+      Promise.resolve(host.sleep(Math.min(10000, Math.max(0, Number(ms) || 0)))).then(() => {
+        if (entry.cancelled) return;
+        timers.delete(id);
+        try { if (typeof fn === 'function') fn(...args); } catch { /* 脚本定时器异常不影响主流程。 */ }
+      }).catch(() => { timers.delete(id); });
+      return id;
+    };
+    const clearTimeoutShim = id => {
+      const entry = timers.get(id);
+      if (entry) {
+        entry.cancelled = true;
+        timers.delete(id);
+      }
+    };
+    const lxConsole = {log() {}, info() {}, warn() {}, error() {}, debug() {}};
+    const lx = {
+      EVENT_NAMES: {
+        request: 'request',
+        inited: 'inited',
+        updateAlert: 'updateAlert',
+        updateInfo: 'updateInfo',
+      },
+      version: '2.0.0',
+      env: 'mobile',
+      currentScriptInfo: meta,
+      on(eventName, handler) {
+        if (eventName === 'request' && typeof handler === 'function') requestHandler = handler;
+      },
+      send(eventName, data) {
+        if (eventName === 'inited') {
+          const payload = data && typeof data === 'object' ? data : {};
+          if (payload.status === false) {
+            initedError = host.error('SOURCE_ERROR', oneLine(payload.message, 160) || 'LX 音源初始化失败');
+            initedReady = true;
+          } else {
+            initedData = payload;
+            initedReady = true;
+          }
+        }
+      },
+      request: lxRequestShim,
+      utils: {
+        buffer: {
+          from: (input, format) => lxMakeBuffer(lxBytes(input, format)),
+          bufToString: (input, format) => lxBufferToString(input, format),
+        },
+        crypto: {
+          aesEncrypt: (buffer, mode, key, iv) => lxAesEncrypt(buffer, mode, key, iv),
+          rsaEncrypt: (buffer, key) => lxRsaEncrypt(buffer, key),
+          randomBytes: size => lxRandomBytes(size),
+          md5: input => lxMd5(input),
+        },
+        zlib: {
+          inflate: async input => {
+            const encoded = lxBase64Encode(lxBytes(input));
+            const inflated = await host.crypto.zlibInflate(encoded, 'base64');
+            return lxMakeBuffer(lxBase64Decode(inflated));
+          },
+          deflate: async input => {
+            const encoded = lxBase64Encode(lxBytes(input));
+            const deflated = await host.crypto.zlibDeflate(encoded, 'base64');
+            return lxMakeBuffer(lxBase64Decode(deflated));
+          },
+        },
+      },
+    };
+    const realGlobal = typeof globalThis !== 'undefined' ? globalThis : {};
+    let scope;
+    if (typeof Proxy === 'function') {
+      scope = new Proxy(realGlobal, {
+        get(target, property) {
+          if (property === 'lx') return lx;
+          if (property === 'globalThis' || property === 'window' || property === 'self') return scope;
+          if (property === 'setTimeout') return setTimeoutShim;
+          if (property === 'clearTimeout') return clearTimeoutShim;
+          if (property === 'console') return lxConsole;
+          const value = target[property];
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+        set(target, property, value) {
+          if (property === 'lx') return true;
+          target[property] = value;
+          return true;
+        },
+      });
+    } else {
+      scope = {
+        lx,
+        globalThis: null,
+        window: null,
+        self: null,
+        setTimeout: setTimeoutShim,
+        clearTimeout: clearTimeoutShim,
+        console: lxConsole,
+      };
+      scope.globalThis = scope;
+      scope.window = scope;
+      scope.self = scope;
+    }
+    try {
+      const runner = new Function('globalThis', 'window', 'self', script + '\n//# sourceURL=lx-source.js');
+      runner.call(scope, scope, scope, scope);
+    } catch (error) {
+      throw host.error('SOURCE_ERROR', 'LX 音源脚本执行失败：' + oneLine(error && error.message || String(error), 200));
+    }
+    for (let attempt = 0; attempt < 50 && !initedReady; attempt += 1) {
+      await host.sleep(100);
+    }
+    if (initedError) throw initedError;
+    if (!initedReady) throw host.error('SOURCE_ERROR', 'LX 音源初始化超时（没有收到 inited 事件）');
+    const inited = initedData;
+    if (!requestHandler) throw host.error('SOURCE_ERROR', 'LX 音源没有注册 request 事件');
+    const sources = inited && inited.sources && typeof inited.sources === 'object' ? inited.sources : null;
+    if (!sources || !Object.keys(sources).length) throw host.error('SOURCE_ERROR', 'LX 音源初始化没有声明 sources');
+    return {handler: requestHandler, sources, meta, inited, timers};
+  }
+  function lxQualitysOf(sourceInfo) {
+    const qualitys = sourceInfo && Array.isArray(sourceInfo.qualitys) ? sourceInfo.qualitys : [];
+    return qualitys.filter(value => ['128k', '320k', 'flac', 'flac24bit'].includes(value));
+  }
+  function lxPickQuality(available, level) {
+    const preferences = {
+      standard: ['128k'],
+      higher: ['320k', '128k'],
+      exhigh: ['320k', 'flac', '128k'],
+      lossless: ['flac', 'flac24bit', '320k', '128k'],
+    };
+    const wanted = preferences[level] || preferences.standard;
+    for (const quality of wanted) {
+      if (available.includes(quality)) return quality;
+    }
+    return available[0] || '128k';
+  }
+  function lxSupports(runtime, platform) {
+    const key = LX_PLATFORM_KEYS[platform];
+    if (!key || !runtime || !runtime.sources) return false;
+    const info = runtime.sources[key];
+    if (!info || !Array.isArray(info.actions) || !info.actions.includes('musicUrl')) return false;
+    return lxQualitysOf(info).length > 0;
+  }
+  function lxResultUrl(result) {
+    if (typeof result === 'string') return result;
+    if (result && typeof result === 'object' && typeof result.url === 'string') return result.url;
+    return '';
+  }
+  function lxAllowedUrl(raw) {
+    const url = httpsUrl(raw);
+    if (!url || !/^https:\/\//i.test(url)) throw host.error('SOURCE_ERROR', 'LX 音源没有返回有效的 HTTPS 播放地址');
+    if (!host.runtime.unrestricted && !declaredHost(url)) {
+      throw host.error('PERMISSION_DENIED', 'LX 音源返回的域名不在插件权限内，请在插件详情开启「单插件信任 / 宽松网络模式」后重试');
+    }
+    return url;
+  }
+  function lxSettingsOf(input) {
+    return input && input.settings && typeof input.settings === 'object' ? input.settings : {};
+  }
+  function lxModeOf(input) {
+    const raw = lxSettingsOf(input).lxMode;
+    return raw === 'prefer' || raw === 'off' ? raw : 'fallback';
+  }
+  function lxSelfTestEnabled(input) {
+    const raw = lxSettingsOf(input).lxSelfTest;
+    return raw !== false && raw !== 'false' && raw !== '0';
+  }
+  function lxMusicInfo(platform, rawSong, item) {
+    const key = LX_PLATFORM_KEYS[platform];
+    const durationMs = platform === 'netease'
+      ? Number(rawSong && rawSong.dt) || 0
+      : (qqDuration(rawSong) || 0);
+    const mid = platform === 'netease'
+      ? String(rawSong && rawSong.id)
+      : (qqSongMid(rawSong) || String(rawSong && rawSong.mid) || '');
+    const numericId = platform === 'netease'
+      ? String(rawSong && rawSong.id)
+      : String(qqSongId(rawSong) || '');
+    const albumName = platform === 'netease' ? albumOf(rawSong) : qqAlbumName(rawSong);
+    const albumId = platform === 'netease'
+      ? String(rawSong && rawSong.al && rawSong.al.id || '')
+      : String(rawSong && rawSong.album && rawSong.album.id || '');
+    const albumMid = platform === 'netease'
+      ? albumId
+      : String(rawSong && rawSong.album && (rawSong.album.mid || rawSong.album.albumMID) || '');
+    const mediaMid = platform === 'qq'
+      ? (oneLine(rawSong && rawSong.file && rawSong.file.media_mid, 80) || mid)
+      : mid;
+    return {
+      id: mid,
+      songmid: mid,
+      songid: numericId,
+      songId: numericId,
+      source: key,
+      name: item && item.title || '',
+      singer: item && Array.isArray(item.authors) ? item.authors.join(' / ') : '',
+      albumName,
+      albumId,
+      albumMid,
+      strMediaMid: mediaMid,
+      duration: Math.round(durationMs / 1000),
+      interval: Math.round(durationMs / 1000),
+      ...(platform === 'qq' ? {copyrightId: numericId} : {}),
+      meta: {songId: numericId, albumId, strMediaMid: mediaMid},
+    };
+  }
+  async function lxSelfTest(runtime, input) {
+    const query = oneLine(lxSettingsOf(input).lxTestQuery, 100) || '周杰伦';
+    let lastError = null;
+    for (const platform of ['netease', 'qq']) {
+      if (!lxSupports(runtime, platform)) continue;
+      let searchResult;
+      try {
+        searchResult = platform === 'netease'
+          ? await searchNetease({...input, filter: {type: 'song'}}, query, 1, '')
+          : await searchQqPlatform({...input, filter: {type: 'song'}}, query, 1, 'song', '');
+      } catch (error) {
+        lastError = error;
+        continue;
+      }
+      const items = (searchResult.items || [])
+        .filter(item => item && item.kind === 'song')
+        .slice(0, 3);
+      if (!items.length) {
+        lastError = host.error('NOT_FOUND', 'LX 自测搜索没有返回歌曲');
+        continue;
+      }
+      for (const item of items) {
+        try {
+          let raw;
+          let full;
+          if (platform === 'netease') {
+            const parsed = parseAnyItemId(item.id);
+            const songs = await songDetails([String(parsed.id)]);
+            raw = songs.find(row => row && String(row.id) === String(parsed.id));
+            if (!raw) throw host.error('NOT_FOUND', 'LX 自测歌曲详情为空');
+            full = songItem(raw, item.cover && item.cover.url);
+            const lyricsData = await api('/api/song/lyric?id=' + parsed.id + '&lv=-1&kv=-1&tv=-1&rv=-1');
+            const lyric = lyricsData && lyricsData.lrc && typeof lyricsData.lrc.lyric === 'string' ? lyricsData.lrc.lyric : '';
+            if (!lyric.trim()) throw host.error('NOT_FOUND', 'LX 自测歌曲没有歌词');
+          } else {
+            const parsed = parseAnyItemId(item.id);
+            raw = await qqGetSong(parsed.id);
+            full = qqSongItem(raw, item.cover && item.cover.url);
+            const lyric = await qqLyrics(parsed.id);
+            if (!lyric.lyric || !lyric.lyric.trim()) throw host.error('NOT_FOUND', 'LX 自测歌曲没有歌词');
+          }
+          const key = LX_PLATFORM_KEYS[platform];
+          const quality = lxPickQuality(lxQualitysOf(runtime.sources[key]), 'standard');
+          const musicInfo = lxMusicInfo(platform, raw, full);
+          const result = await runtime.handler({
+            source: key,
+            action: 'musicUrl',
+            info: {type: quality, musicInfo},
+          });
+          const url = lxAllowedUrl(lxResultUrl(result));
+          return {
+            ok: true,
+            query,
+            platform,
+            itemId: full.id,
+            title: full.title,
+            artist: full.artist || '',
+            sourceKey: key,
+            sourceName: runtime.sources[key].name || key,
+            quality,
+            url,
+            tested: {search: true, detail: true, lyrics: true, musicUrl: true},
+          };
+        } catch (error) {
+          lastError = error;
+        }
+      }
+    }
+    throw lastError || host.error('SOURCE_ERROR', 'LX 音源没有声明 wy / tx 源，无法接入当前三个音乐平台');
+  }
+  async function lxScriptText(input) {
+    const settings = lxSettingsOf(input);
+    const inline = typeof settings.lxScript === 'string' ? settings.lxScript.trim() : '';
+    if (inline) return {script: inline, fingerprintSource: 'inline\n' + inline, url: ''};
+    const rawUrl = typeof settings.lxScriptUrl === 'string' ? settings.lxScriptUrl.trim() : '';
+    if (!rawUrl) return null;
+    const response = await requestHost(httpsUrl(rawUrl), {
+      method: 'GET',
+      headers: {'User-Agent': host.runtime.userAgent || QQ_WEB_UA},
+    });
+    if (response.status < 200 || response.status >= 300) {
+      throw host.error('SOURCE_ERROR', 'LX 音源脚本下载失败（HTTP ' + response.status + '）');
+    }
+    const script = typeof response.body === 'string' ? response.body.trim() : '';
+    if (!script) throw host.error('SOURCE_ERROR', 'LX 音源脚本地址返回了空内容');
+    return {script, fingerprintSource: 'url\n' + rawUrl + '\n' + script, url: rawUrl};
+  }
+  async function lxEnsure(input) {
+    const mode = lxModeOf(input);
+    if (mode === 'off') return null;
+    if (lxEnsurePromise) return lxEnsurePromise;
+    lxEnsurePromise = (async () => {
+      let source;
+      try {
+        source = await lxScriptText(input);
+      } catch (error) {
+        const settings = lxSettingsOf(input);
+        const result = {ok: false, error: oneLine(error && error.message || String(error), 240)};
+        try {
+          const fingerprint = await host.crypto.sha1('load-failed\n'
+            + (settings.lxScript || settings.lxScriptUrl || ''));
+          await host.storage.set(LX_STATE_KEY, JSON.stringify({
+            fingerprint, result: {...result, at: new Date().toISOString()},
+          }));
+        } catch { /* 保存失败不影响官方源回退。 */ }
+        return {ok: false, result, runtime: null, mode};
+      }
+      if (!source) return null;
+      const query = oneLine(lxSettingsOf(input).lxTestQuery, 100) || '周杰伦';
+      const fingerprint = await host.crypto.sha1(source.fingerprintSource + '\n' + query
+        + '\n' + (lxSelfTestEnabled(input) ? '1' : '0'));
+      let stored = null;
+      try {
+        const raw = await host.storage.get(LX_STATE_KEY);
+        if (raw) stored = JSON.parse(raw);
+      } catch { /* 损坏的本地自检状态按未测试处理。 */ }
+      if (!lxRuntimeCache || lxRuntimeCache.fingerprint !== fingerprint) {
+        let runtime;
+        try {
+          runtime = await lxCreateRuntime(source.script);
+        } catch (error) {
+          const result = {ok: false, error: oneLine(error && error.message || String(error), 240)};
+          await host.storage.set(LX_STATE_KEY, JSON.stringify({
+            fingerprint, result: {...result, at: new Date().toISOString(), meta: lxMetaStored(lxMeta(source.script))},
+          }));
+          return {ok: false, result, runtime: null, mode};
+        }
+        lxRuntimeCache = {fingerprint, runtime, meta: lxMeta(source.script)};
+      }
+      let result;
+      const freshFailure = stored && stored.result && stored.result.at
+        ? Date.now() - Date.parse(stored.result.at) < 300000
+        : false;
+      if (stored && stored.fingerprint === fingerprint && stored.result
+        && (stored.result.ok || freshFailure || !lxSelfTestEnabled(input))) {
+        result = stored.result;
+      } else if (!lxSelfTestEnabled(input)) {
+        result = {
+          ok: true,
+          skipped: true,
+          meta: lxMetaStored(lxRuntimeCache.meta),
+          sources: Object.keys(lxRuntimeCache.runtime.sources),
+        };
+        await host.storage.set(LX_STATE_KEY, JSON.stringify({
+          fingerprint, result: {...result, at: new Date().toISOString()},
+        }));
+      } else {
+        try {
+          result = await lxSelfTest(lxRuntimeCache.runtime, input);
+        } catch (error) {
+          result = {ok: false, error: oneLine(error && error.message || String(error), 240)};
+        }
+        await host.storage.set(LX_STATE_KEY, JSON.stringify({
+          fingerprint,
+          result: {...result, at: new Date().toISOString(), meta: lxMetaStored(lxRuntimeCache.meta)},
+        }));
+      }
+      return {
+        ok: Boolean(result && result.ok),
+        result,
+        runtime: lxRuntimeCache.runtime,
+        mode,
+      };
+    })().finally(() => { lxEnsurePromise = null; });
+    return lxEnsurePromise;
+  }
+  async function lxStatusSummary(input) {
+    const settings = lxSettingsOf(input);
+    if (!(typeof settings.lxScript === 'string' && settings.lxScript.trim())
+      && !(typeof settings.lxScriptUrl === 'string' && settings.lxScriptUrl.trim())) return '';
+    if (lxModeOf(input) === 'off') return 'LX音源：已关闭';
+    let state = null;
+    try {
+      const raw = await host.storage.get(LX_STATE_KEY);
+      if (raw) state = JSON.parse(raw);
+    } catch { /* 忽略。 */ }
+    if (!state || !state.result) return 'LX音源：待自检';
+    if (state.result.skipped) return 'LX音源：已加载（未自检）';
+    if (state.result.ok) return 'LX音源：自检通过（搜索/详情/歌词/取链）';
+    return 'LX音源：自检失败 · ' + oneLine(state.result.error || '未知错误', 120);
+  }
+  async function lxResolveSong(runtime, platform, rawSong, item, level) {
+    if (!runtime || !lxSupports(runtime, platform) || !rawSong || !item) return null;
+    const key = LX_PLATFORM_KEYS[platform];
+    const sourceInfo = runtime.sources[key];
+    const quality = lxPickQuality(lxQualitysOf(sourceInfo), level);
+    const musicInfo = lxMusicInfo(platform, rawSong, item);
+    const result = await runtime.handler({
+      source: key,
+      action: 'musicUrl',
+      info: {type: quality, musicInfo},
+    });
+    const url = lxAllowedUrl(lxResultUrl(result));
+    const headers = result && typeof result === 'object' && result.headers && typeof result.headers === 'object'
+      ? result.headers : undefined;
+    return {
+      id: 'lx:' + key,
+      label: oneLine('LX音源 · ' + (sourceInfo.name || key) + ' · ' + (LEVEL_NAMES[level] || '在线播放'), 100),
+      url,
+      mimeType: mimeOf(null, url),
+      expiresAt: null,
+      ...(headers ? {headers} : {}),
+    };
+  }
+  function lxSupportsAny(runtime) {
+    return Boolean(runtime && ['netease', 'qq'].some(platform => lxSupports(runtime, platform)));
+  }
+  function lxReadyUsable(lxReady) {
+    return Boolean(lxReady && lxReady.ok && lxReady.runtime && lxSupportsAny(lxReady.runtime));
+  }
+  async function lxAnyPlatformLoggedIn() {
+    for (const platform of PLATFORM_ORDER) {
+      if (await loggedInPlatform(platform)) return true;
+    }
+    return false;
+  }
+  async function lxShouldPrefer(lxReady, platform, lxItem) {
+    if (!lxReady || !lxReady.ok || !lxReady.runtime) return false;
+    if (lxReady.mode === 'prefer') return true;
+    if (lxReady.mode === 'off') return false;
+    if (lxItem) return true;
+    return !(await loggedInPlatform(platform));
+  }
+  function lxDisplayItem(item) {
+    if (!item || typeof item !== 'object') return null;
+    const original = String(item.id || '');
+    if (!original) return null;
+    const already = /^lx:/i.test(original);
+    const originalId = already ? original.slice(3) : original;
+    return {
+      ...item,
+      id: already ? original : 'lx:' + original,
+      sourceName: 'LX音源',
+      subSourceId: 'lx',
+      subSource: 'lx',
+      siteName: 'LX音源',
+      metadata: {
+        ...(item.metadata && typeof item.metadata === 'object' ? item.metadata : {}),
+        lxSource: true,
+        lxOriginalId: originalId,
+        lxOriginalPlatform: item.metadata && item.metadata.platform
+          ? item.metadata.platform : (item.subSourceId || ''),
+        lxOriginalSourceName: item.sourceName || '',
+      },
+    };
+  }
+  function lxShuffle(items) {
+    const out = items.slice();
+    for (let i = out.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const temp = out[i];
+      out[i] = out[j];
+      out[j] = temp;
+    }
+    return out;
+  }
+  function lxUniqueBySong(items) {
+    const seen = new Set();
+    const out = [];
+    for (const item of items) {
+      if (!item) continue;
+      const title = String(item.title || '').toLowerCase().replace(/\s+/g, '');
+      const artist = String(item.artist || (Array.isArray(item.authors) ? item.authors.join('/') : '')).toLowerCase().replace(/\s+/g, '');
+      const key = title + '|' + artist;
+      if (title && seen.has(key)) continue;
+      if (title) seen.add(key);
+      out.push(item);
+    }
+    return out;
+  }
+  async function latestLx(input, lxReady) {
+    const page = pageOf(input);
+    if (page > 1 || !lxReadyUsable(lxReady)) return {items: [], nextPage: null};
+    const supported = ['netease', 'qq'].filter(platform => lxSupports(lxReady.runtime, platform));
+    if (!supported.length) return {items: [], nextPage: null};
+    const keywords = [
+      '周杰伦', '林俊杰', '邓紫棋', '陈奕迅', '五月天', '孙燕姿',
+      '王力宏', '毛不易', '许嵩', '张杰', '蔡依林', '周深',
+      '薛之谦', '李荣浩', 'Beyond', '梁静茹', '陶喆', '张惠妹',
+    ];
+    const collected = [];
+    for (let attempt = 0; attempt < 3 && collected.length < 30; attempt += 1) {
+      const platform = supported[Math.floor(Math.random() * supported.length)];
+      const keyword = keywords[Math.floor(Math.random() * keywords.length)];
+      try {
+        const result = platform === 'netease'
+          ? await searchNetease({...input, filter: {type: 'song'}}, keyword, 1, '')
+          : await searchQqPlatform({...input, filter: {type: 'song'}}, keyword, 1, 'song', '');
+        for (const item of result.items || []) {
+          if (item && item.kind === 'song') collected.push(item);
+        }
+      } catch { /* 换一个关键词再试。 */ }
+    }
+    let items = lxUniqueBySong(uniqueItems(collected.map(lxDisplayItem)));
+    if (!items.length) {
+      try {
+        const fallback = supported.includes('netease') ? await latestNetease(input) : await latestQq(input);
+        items = lxUniqueBySong(uniqueItems((fallback.items || []).filter(item => item && item.kind === 'song').map(lxDisplayItem)));
+      } catch { /* 保持空列表，避免首页崩溃。 */ }
+    }
+    return {items: lxShuffle(items).slice(0, 30), nextPage: null};
+  }
+  async function searchLxPlatform(input, query, page, type, authorId, lxReady) {
+    if (!lxReadyUsable(lxReady)) {
+      throw host.error('SOURCE_ERROR', '请先在插件设置里导入可用的 LX 音源');
+    }
+    const supported = ['netease', 'qq'].filter(platform => lxSupports(lxReady.runtime, platform));
+    if (!supported.length) {
+      throw host.error('SOURCE_ERROR', 'LX 音源没有声明可接入的 wy / tx 源');
+    }
+    const entries = await Promise.all(supported.map(async platform => {
+      try {
+        const result = platform === 'netease'
+          ? await searchNetease(input, query, page, authorId)
+          : await searchQqPlatform(input, query, page, type, authorId);
+        return {platform, result};
+      } catch {
+        return null;
+      }
+    }));
+    const items = lxUniqueBySong(mergeSearchResults(entries, query, type).map(lxDisplayItem));
+    const nextPage = entries.some(entry => entry && entry.result && entry.result.nextPage) ? page + 1 : null;
+    return {items, nextPage};
   }
   function qqCookieMap(header) {
     const map = cookieMap(header);
@@ -2121,7 +3145,7 @@ export default function createPlugin(host) {
     }
     return false;
   }
-  async function homePlatformCandidates(input) {
+  async function homePlatformCandidates(input, lxReady) {
     const raw = input && input.settings && typeof input.settings === 'object'
       ? input.settings.platform : '';
     if (raw === 'netease' || raw === 'qq' || raw === 'soda') return [raw];
@@ -2129,7 +3153,7 @@ export default function createPlugin(host) {
     for (const platform of PLATFORM_ORDER) {
       if (await loggedInPlatform(platform)) candidates.push(platform);
     }
-    if (!candidates.length) candidates.push('netease');
+    if (!candidates.length) candidates.push(lxReadyUsable(lxReady) ? 'lx' : 'netease');
     return candidates;
   }
   async function latestNetease(input) {
@@ -2263,11 +3287,23 @@ export default function createPlugin(host) {
     if (value.startsWith('C400') || /\.m4a/i.test(value)) return 'audio/mp4';
     return 'audio/mpeg';
   }
-  async function resolveQq(input, parsed) {
+  async function resolveQq(input, parsed, lxReady) {
     const mid = parseQqSongRef(input && input.chapterId, parsed);
     const level = qualityOf(input);
     const cookie = await qqCookie();
     const song = await qqGetSong(mid);
+    const tryLx = async () => {
+      if (!lxReady || !lxReady.ok || !lxReady.runtime) return null;
+      try {
+        return await lxResolveSong(lxReady.runtime, 'qq', song, qqSongItem(song), level);
+      } catch {
+        return null;
+      }
+    };
+    if (await lxShouldPrefer(lxReady, 'qq', parsed.lxItem)) {
+      const fromLx = await tryLx();
+      if (fromLx) return {kind: 'audio', sources: [fromLx]};
+    }
     const mediaMid = oneLine(song && song.file && song.file.media_mid, 80) || mid;
     const prefixes = level === 'lossless' ? ['F000', 'M800', 'M500']
       : level === 'exhigh' ? ['M800', 'M500', 'C400']
@@ -2308,6 +3344,10 @@ export default function createPlugin(host) {
           expiresAt: Number.isFinite(expires) && expires > 0 ? Math.round(Date.now() + expires * 1000) : null,
         }],
       };
+    }
+    if (lxReady && lxReady.mode === 'fallback') {
+      const fromLx = await tryLx();
+      if (fromLx) return {kind: 'audio', sources: [fromLx]};
     }
     const legacy = httpsUrl(song && song.url);
     if (legacy && declaredHost(legacy)) {
@@ -3240,7 +4280,7 @@ export default function createPlugin(host) {
         {
           key: 'searchScope',
           title: '搜索平台',
-          description: '默认同时搜索网易云、QQ音乐和汽水音乐；也可只搜某一个平台。',
+          description: '默认同时搜索网易云、QQ音乐和汽水音乐；只配置 LX 音源且三个平台都未登录时，会自动改用 LX 音源搜索，也可手动选「仅LX音源」。',
           type: 'radio',
           defaultValue: 'all',
           options: SEARCH_SCOPES,
@@ -3277,6 +4317,46 @@ export default function createPlugin(host) {
             off: '关闭 EM，仅用官方',
           },
         },
+        {
+          key: 'lxMode',
+          title: 'LX 音源播放策略',
+          description: '导入 LX Music 自定义源脚本后使用；fallback 官方失败时用 LX，prefer 优先用 LX，off 关闭。脚本会在插件沙箱内执行，请只导入可信来源。',
+          type: 'radio',
+          defaultValue: 'fallback',
+          options: {
+            fallback: '官方失败时用 LX',
+            prefer: 'LX 音源优先',
+            off: '关闭 LX 音源',
+          },
+        },
+        {
+          key: 'lxScriptUrl',
+          title: 'LX 音源脚本地址',
+          description: '填 LX Music 自定义源 .js 直链；插件会下载后执行。脚本里的网络域名需在插件权限内，否则请开启单插件信任 / 宽松网络模式。留空则使用下面的粘贴内容。',
+          type: 'text',
+          defaultValue: '',
+        },
+        {
+          key: 'lxScript',
+          title: 'LX 音源脚本内容',
+          description: '直接粘贴 LX Music 自定义源脚本；有内容时优先于上面的脚本地址。脚本在插件沙箱中执行，请只导入可信来源。',
+          type: 'text',
+          defaultValue: '',
+        },
+        {
+          key: 'lxSelfTest',
+          title: '导入后自动自测',
+          description: '脚本首次使用或内容变化时，自动测试搜索、音乐详情、歌词和 LX 取链；结果写入插件本地状态，并在来源账号页显示摘要。',
+          type: 'toggle',
+          defaultValue: true,
+        },
+        {
+          key: 'lxTestQuery',
+          title: 'LX 自测关键词',
+          description: '自动自测时用这个关键词找一首歌；默认「周杰伦」。',
+          type: 'text',
+          defaultValue: '周杰伦',
+        },
       ]};
     },
 
@@ -3287,11 +4367,14 @@ export default function createPlugin(host) {
     },
 
     async latest(input) {
-      const candidates = await homePlatformCandidates(input);
+      const lxReady = await lxEnsure(input).catch(() => null);
+      const candidates = await homePlatformCandidates(input, lxReady);
       let lastError = null;
       for (const platform of candidates) {
         try {
-          const result = platform === 'qq'
+          const result = platform === 'lx'
+            ? await latestLx(input, lxReady)
+            : platform === 'qq'
             ? await latestQq(input)
             : platform === 'soda'
               ? await latestSoda(input)
@@ -3306,12 +4389,17 @@ export default function createPlugin(host) {
     },
 
     async search(input) {
+      const lxReady = await lxEnsure(input).catch(() => null);
       const page = pageOf(input);
       const query = oneLine(input && input.query, 200);
       const authorId = safeId(input && input.authorId);
       const type = pickSearchType(input && input.filter);
-      const scope = authorId ? 'netease' : searchScopeOf(input);
+      let scope = authorId ? 'netease' : searchScopeOf(input);
       if (!query && !authorId) return {items: [], nextPage: null};
+      if (scope === 'all' && lxReadyUsable(lxReady) && !(await lxAnyPlatformLoggedIn())) {
+        scope = 'lx';
+      }
+      if (scope === 'lx') return searchLxPlatform(input, query, page, type, authorId, lxReady);
       if (scope === 'netease') return searchNetease(input, query, page, authorId);
       if (scope === 'qq') return searchQqPlatform(input, query, page, type, authorId);
       if (scope === 'soda') return searchSodaPlatform(input, query, page, type, authorId);
@@ -3333,33 +4421,44 @@ export default function createPlugin(host) {
     },
 
     async detail(input) {
+      await lxEnsure(input).catch(() => null);
       const rawItemId = input && typeof input === 'object' ? input.itemId : '';
       const parsed = parseAnyItemId(inputItemIdRaw(input));
-      if (parsed.platform === 'qq') return detailQq(input, parsed);
-      if (parsed.platform === 'soda') return detailSoda(input, parsed);
+      if (parsed.platform === 'qq') {
+        const result = await detailQq(input, parsed);
+        return parsed.lxItem ? lxDisplayItem(result) : result;
+      }
+      if (parsed.platform === 'soda') {
+        const result = await detailSoda(input, parsed);
+        return parsed.lxItem ? lxDisplayItem(result) : result;
+      }
       const {kind, id} = parsed;
       if (kind === 'song') {
         const songs = await songDetails([id]);
         const song = songs.find(row => String(row.id) === id);
         if (!song) throw host.error('NOT_FOUND', '网易云上没有找到该歌曲');
-        return withOriginalItemId(songItem(song), rawItemId);
+        const result = withOriginalItemId(songItem(song), rawItemId);
+        return parsed.lxItem ? lxDisplayItem(result) : result;
       }
       if (kind === 'playlist') {
         const data = await api('/api/v6/playlist/detail?id=' + id);
         const playlist = data.playlist;
         if (!playlist || String(playlist.id) !== id) throw host.error('NOT_FOUND', '网易云上没有找到该歌单');
-        return withOriginalItemId(playlistItem(playlist), rawItemId);
+        const result = withOriginalItemId(playlistItem(playlist), rawItemId);
+        return parsed.lxItem ? lxDisplayItem(result) : result;
       }
       if (kind === 'album') {
         const data = await api('/api/v1/album/' + id);
         const album = data.album;
         if (!album || String(album.id) !== id) throw host.error('NOT_FOUND', '网易云上没有找到该专辑');
-        return withOriginalItemId(albumItem(album), rawItemId);
+        const result = withOriginalItemId(albumItem(album), rawItemId);
+        return parsed.lxItem ? lxDisplayItem(result) : result;
       }
       const data = await api('/api/v1/artist/' + id);
       const artist = data.artist;
       if (!artist || String(artist.id) !== id) throw host.error('NOT_FOUND', '网易云上没有找到该歌手');
-      return withOriginalItemId(artistItem(artist), rawItemId);
+      const result = withOriginalItemId(artistItem(artist), rawItemId);
+      return parsed.lxItem ? lxDisplayItem(result) : result;
     },
 
     async chapters(input) {
@@ -3406,8 +4505,9 @@ export default function createPlugin(host) {
     },
 
     async resolve(input) {
+      const lxReady = await lxEnsure(input).catch(() => null);
       const parsed = parseAnyItemId(inputItemIdRaw(input));
-      if (parsed.platform === 'qq') return resolveQq(input, parsed);
+      if (parsed.platform === 'qq') return resolveQq(input, parsed, lxReady);
       if (parsed.platform === 'soda') return resolveSoda(input, parsed);
       const item = parsed;
       const songId = resolveSongId(input, item);
@@ -3416,6 +4516,22 @@ export default function createPlugin(host) {
       }
       const level = qualityOf(input);
       const em = emSettingsOf(input);
+      const preferLx = await lxShouldPrefer(lxReady, 'netease', item.lxItem);
+      const tryLx = async () => {
+        if (!lxReady || !lxReady.ok || !lxReady.runtime) return null;
+        try {
+          const songs = await songDetails([songId]);
+          const raw = songs.find(row => row && String(row.id) === String(songId));
+          if (!raw) return null;
+          return await lxResolveSong(lxReady.runtime, 'netease', raw, songItem(raw), level);
+        } catch {
+          return null;
+        }
+      };
+      if (preferLx) {
+        const fromLx = await tryLx();
+        if (fromLx) return {kind: 'audio', sources: [fromLx]};
+      }
       let emTried = false;
       let emFailed = false;
       const tryEm = async () => {
@@ -3448,12 +4564,22 @@ export default function createPlugin(host) {
         if (em.mode === 'auto' && !meets) {
           const fromEm = await tryEm();
           if (fromEm) return {kind: 'audio', sources: [fromEm]};
+          const fromLx = await tryLx();
+          if (fromLx) return {kind: 'audio', sources: [fromLx]};
+        }
+        if (lxReady && lxReady.mode === 'fallback' && !meets) {
+          const fromLx = await tryLx();
+          if (fromLx) return {kind: 'audio', sources: [fromLx]};
         }
         return {kind: 'audio', sources: [official.source]};
       }
       if (em.mode !== 'off') {
         const fromEm = await tryEm();
         if (fromEm) return {kind: 'audio', sources: [fromEm]};
+      }
+      if (lxReady && lxReady.mode === 'fallback') {
+        const fromLx = await tryLx();
+        if (fromLx) return {kind: 'audio', sources: [fromLx]};
       }
       if (official) {
         const code = Number(official.entry && official.entry.code);
@@ -3468,6 +4594,7 @@ export default function createPlugin(host) {
     },
 
     async lyrics(input) {
+      await lxEnsure(input).catch(() => null);
       const parsed = parseAnyItemId(inputItemIdRaw(input));
       if (parsed.platform === 'qq') return lyricsQq(input, parsed);
       if (parsed.platform === 'soda') return lyricsSoda(input, parsed);
@@ -3562,22 +4689,30 @@ export default function createPlugin(host) {
 
     async accountProfile(input) {
       const platform = platformOfInput(input);
-      if (platform === 'qq') return accountProfileQq();
-      if (platform === 'soda') return accountProfileSoda();
-      const data = await accountData();
-      if (!data) return {signedIn: false};
-      const profile = data.profile;
-      const vipType = Number(profile.vipType);
-      const vipActive = Number.isFinite(vipType) && vipType > 0;
-      const avatar = imageResource(profile.avatarUrl || data.account.avatarUrl);
-      return {
-        signedIn: true,
-        displayName: oneLine(profile.nickname, 200) || oneLine(data.account.userName, 200) || '网易云用户',
-        handle: 'UID ' + String(profile.userId),
-        ...(avatar ? {avatarUrl: avatar.url} : {}),
-        vipActive,
-        ...(vipActive ? {tierLabel: vipType === 11 ? '黑胶 VIP' : 'VIP'} : {tierLabel: '普通用户'}),
-      };
+      await lxEnsure(input).catch(() => null);
+      let result;
+      if (platform === 'qq') result = await accountProfileQq();
+      else if (platform === 'soda') result = await accountProfileSoda();
+      else {
+        const data = await accountData();
+        if (!data) result = {signedIn: false};
+        else {
+          const profile = data.profile;
+          const vipType = Number(profile.vipType);
+          const vipActive = Number.isFinite(vipType) && vipType > 0;
+          const avatar = imageResource(profile.avatarUrl || data.account.avatarUrl);
+          result = {
+            signedIn: true,
+            displayName: oneLine(profile.nickname, 200) || oneLine(data.account.userName, 200) || '网易云用户',
+            handle: 'UID ' + String(profile.userId),
+            ...(avatar ? {avatarUrl: avatar.url} : {}),
+            vipActive,
+            ...(vipActive ? {tierLabel: vipType === 11 ? '黑胶 VIP' : 'VIP'} : {tierLabel: '普通用户'}),
+          };
+        }
+      }
+      const summary = await lxStatusSummary(input);
+      return summary ? {...result, quotaSummary: summary} : result;
     },
 
     async library(input) {

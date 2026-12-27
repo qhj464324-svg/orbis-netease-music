@@ -1,8 +1,8 @@
 {
   "name": "orbis-netease-music",
-  "version": "2.0.4",
+  "version": "2.2.0",
   "private": true,
-  "description": "网易云音乐 / QQ 音乐 / 汽水音乐三平台 Orbis 0.1 音频连接器（平台切换、汽水扫码登录、首页推荐、聚合搜索、播放、歌词、精选评论）",
+  "description": "网易云音乐 / QQ 音乐 / 汽水音乐三平台 Orbis 0.1 音频连接器（平台切换、QQ/汽水扫码登录、LX 音源导入与自检、只配 LX 时的随机 LX 首页与 LX 搜索展示、聚合搜索、播放、歌词、精选评论）",
   "type": "module",
   "engines": {
     "node": ">=20"
