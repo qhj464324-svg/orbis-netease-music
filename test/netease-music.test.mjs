@@ -65,13 +65,20 @@ async function makeFixture(route) {
 test('manifest: 网易云音频插件的声明与能力完整', async () => {
   assert.equal(manifest.mediaType, 'audio');
   assert.deepEqual(manifest.features, ['browse', 'filters', 'account', 'accountProfile', 'library', 'lyrics', 'comments']);
+  assert.deepEqual(manifest.subSources.map(row => row.id), ['netease', 'qq', 'soda']);
+  assert.equal(manifest.defaultSubSource, 'netease');
   assert.ok(manifest.permissions.network.origins.includes('https://music.163.com'));
   assert.ok(manifest.permissions.network.origins.includes('https://*.music.126.net'));
   assert.ok(manifest.permissions.network.origins.includes('https://api.guazi.fun'));
   const {invoke} = await makeFixture(async () => plain({}));
   const settings = await invoke('settings');
-  assert.deepEqual(settings.items.map(row => row.key), ['level', 'emKey', 'emMode']);
-  assert.equal(settings.items[0].defaultValue, 'exhigh');
+  assert.deepEqual(settings.items.map(row => row.key), ['platform', 'searchScope', 'level', 'emKey', 'emMode']);
+  assert.equal(settings.items.find(row => row.key === 'platform').defaultValue, 'auto');
+  assert.deepEqual(settings.items.find(row => row.key === 'platform').options, {
+    auto: '自动（按登录优先级）', netease: '网易云音乐', qq: 'QQ音乐', soda: '汽水音乐',
+  });
+  assert.equal(settings.items.find(row => row.key === 'searchScope').defaultValue, 'all');
+  assert.equal(settings.items.find(row => row.key === 'level').defaultValue, 'exhigh');
   const emKey = settings.items.find(row => row.key === 'emKey');
   assert.equal(emKey.type, 'secret');
   assert.equal(emKey.defaultValue, '');
